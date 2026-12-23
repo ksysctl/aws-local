@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Local AWS for any project: MiniStack + AWS Emulator + StackPort. No AWS account.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+EMU_BIN="$HOME/.local/opt/aws-emulator/bin/aws-emulator"
+EMU_DIR="$HOME/.aws/emulator/9297"
+MINI_URL=http://127.0.0.1:4566
+EMU_URL=https://127.0.0.1:9297
+UI_URL=http://127.0.0.1:8080
+UNITS=(aws-local-ministack aws-local-emulator aws-local-stackport)
+
+usage() { cat <<USAGE
+Usage: aws-local <command> [ministack|emulator]
+
+  start               start MiniStack, AWS Emulator and StackPort ($UI_URL)
+  stop                stop all three (MiniStack data is kept, AWS Emulator data is lost)
+  status              show what is running
+  logs                show recent logs
+  env [backend]       print exports:  eval "\$(aws-local env)"
+  dotenv [backend]    print KEY=value lines for a project's .env file
+  run [backend] -- <command...>   run one command against the local AWS
+  reset               delete ALL data in MiniStack
+
+The default backend is ministack.
+USAGE
+}
+
+die() { echo "aws-local: $*" >&2; exit 1; }
+
+# KEY=value lines for a backend
+vars() {
+  case "$1" in
+    ministack) cat <<V
+AWS_ENDPOINT_URL=$MINI_URL
+AWS_ACCESS_KEY_ID=test
+AWS_SECRET_ACCESS_KEY=test
+V
+      ;;
+    emulator) cat <<V
+AWS_ENDPOINT_URL=$EMU_URL
+AWS_SHARED_CREDENTIALS_FILE=$EMU_DIR/emulator_credentials
+AWS_CONFIG_FILE=$EMU_DIR/config
+AWS_CA_BUNDLE=$EMU_DIR/ca.pem
+NODE_EXTRA_CA_CERTS=$EMU_DIR/ca.pem
+AWS_DISABLE_HOST_PREFIX_INJECTION=true
+V
+      ;;
+    *) die "unknown backend '$1' (use ministack or emulator)" ;;
+  esac
+  cat <<V
+AWS_REGION=us-east-1
+AWS_DEFAULT_REGION=us-east-1
+AWS_EC2_METADATA_DISABLED=true
+V
+}
+
+# Cleared first, so real AWS settings or the other backend's never leak in
+CLEAR=(AWS_PROFILE AWS_DEFAULT_PROFILE AWS_SESSION_TOKEN AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+  AWS_SHARED_CREDENTIALS_FILE AWS_CONFIG_FILE AWS_CA_BUNDLE NODE_EXTRA_CA_CERTS
+  AWS_DISABLE_HOST_PREFIX_INJECTION)
+
+mini_ok() { curl -sf --max-time 2 "$MINI_URL/_ministack/health" >/dev/null; }
+emu_ok()  { curl -sf --max-time 2 --cacert "$EMU_DIR/ca.pem" "$EMU_URL/__admin/health" >/dev/null 2>&1; }
+ui_ok()   { curl -sf --max-time 5 "$UI_URL/api/health" >/dev/null; }
+
+unit() { # name port [systemd-run options...] -- command...
+  local name=$1 port=$2; shift 2
+  systemctl --user is-active -q "$name" && return 0
+  if [ -n "$(ss -Hltn "sport = :$port")" ]; then die "port $port is already used by another program"; fi
+  systemctl --user reset-failed "$name" 2>/dev/null || true
+  systemd-run --user --quiet --unit="$name" --working-directory="$ROOT" "$@"
+}
+
+wait_ok() { # check label unit
+  for _ in $(seq 60); do "$1" && { echo "ready: $2"; return 0; }; sleep 0.5; done
+  journalctl --user -u "$3" -n 20 --no-pager >&2 || true
+  die "$2 did not become ready"
+}
+
+start() {
+  mkdir -p "$ROOT/data/state" "$ROOT/data/s3" "$ROOT/data/stackport"
+  unit aws-local-ministack 4566 \
+    -E BIND_HOST=127.0.0.1 -E GATEWAY_PORT=4566 -E MINISTACK_HOST=127.0.0.1 \
+    -E PERSIST_STATE=1 -E STATE_DIR="$ROOT/data/state" \
+    -E S3_PERSIST=1 -E S3_DATA_DIR="$ROOT/data/s3" \
+    -- "$ROOT/.venv/bin/ministack"
+  unit aws-local-emulator 9297 -p MemoryMax=2G -p MemorySwapMax=0 \
+    -- "$EMU_BIN" --telemetry off
+  wait_ok mini_ok "MiniStack     $MINI_URL" aws-local-ministack
+  wait_ok emu_ok  "AWS Emulator  $EMU_URL" aws-local-emulator
+  unit aws-local-stackport 8080 \
+    -E STACKPORT_ENDPOINTS="ministack=$MINI_URL,aws-emulator=$EMU_URL" \
+    -E AWS_ACCESS_KEY_ID=test -E AWS_SECRET_ACCESS_KEY=test -E AWS_REGION=us-east-1 \
+    -E STACKPORT_DATA_DIR="$ROOT/data/stackport" \
+    -- "$ROOT/.venv/bin/stackport" serve --host 127.0.0.1 --port 8080
+  wait_ok ui_ok   "StackPort     $UI_URL" aws-local-stackport
+}
+
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+  start) start ;;
+  stop) for u in "${UNITS[@]}"; do
+      if systemctl --user is-active -q "$u"; then systemctl --user stop "$u"; fi
+    done; echo stopped ;;
+  status)
+    mini_ok && echo "MiniStack     up    $MINI_URL" || echo "MiniStack     down"
+    emu_ok  && echo "AWS Emulator  up    $EMU_URL"  || echo "AWS Emulator  down"
+    ui_ok   && echo "StackPort     up    $UI_URL"   || echo "StackPort     down" ;;
+  logs) journalctl --user -u "${UNITS[0]}" -u "${UNITS[1]}" -u "${UNITS[2]}" -n 100 --no-pager ;;
+  env)
+    v="$(vars "${1:-ministack}")"
+    echo "unset ${CLEAR[*]}"
+    while IFS= read -r l; do printf 'export %s=%q\n' "${l%%=*}" "${l#*=}"; done <<<"$v" ;;
+  dotenv) vars "${1:-ministack}" ;;
+  run)
+    b=ministack
+    case "${1:-}" in ministack|emulator) b=$1; shift ;; esac
+    [ "${1:-}" = -- ] && shift
+    [ $# -gt 0 ] || die "run needs a command"
+    mapfile -t kv < <(vars "$b")
+    unset "${CLEAR[@]}"
+    exec env "${kv[@]}" "$@" ;;
+  reset) curl -sf -X POST "$MINI_URL/_ministack/reset" >/dev/null || die "reset failed (is MiniStack running?)"
+    echo "MiniStack data deleted" ;;
+  help|-h|--help) usage ;;
+  *) usage >&2; exit 1 ;;
+esac
