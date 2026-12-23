@@ -34,6 +34,8 @@ start; the files are read again by path, so restart your app after restarting it
 
 - Real AWS credentials are cleared by `env` and `run`, but not by `dotenv`.
 - Neither emulator is a security test: AWS Emulator does not evaluate IAM policies.
+- Node Lambdas run with the `node` on your `PATH` when you ran `aws-local start`. After
+  changing Node versions, run `aws-local stop` and `aws-local start`.
 - Services do not start at login. Run `aws-local start` after a reboot.
 
 ## Reinstall

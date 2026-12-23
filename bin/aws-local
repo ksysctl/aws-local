@@ -80,7 +80,9 @@ wait_ok() { # check label unit
 
 start() {
   mkdir -p "$ROOT/data/state" "$ROOT/data/s3" "$ROOT/data/stackport"
+  # systemd's own PATH lacks nvm and similar; MiniStack needs `node` to run Node Lambdas
   unit aws-local-ministack 4566 \
+    -E PATH="$PATH" \
     -E BIND_HOST=127.0.0.1 -E GATEWAY_PORT=4566 -E MINISTACK_HOST=127.0.0.1 \
     -E PERSIST_STATE=1 -E STATE_DIR="$ROOT/data/state" \
     -E S3_PERSIST=1 -E S3_DATA_DIR="$ROOT/data/s3" \
